@@ -1,0 +1,49 @@
+[package]
+name = "mpengine"
+version = "0.1.0"
+edition = "2021"
+description = "On-device inference engine for the memory-pool LM (CPU first; pool rows read from disk)"
+license = "Apache-2.0"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "mpe"
+path = "src/bin/mpe.rs"
+
+[[bin]]
+name = "vkbench"
+path = "src/bin/vkbench.rs"
+required-features = ["vulkan"]
+
+[features]
+default = ["tokenizer"]
+# text in / text out in the CLI (pure-Rust regex, so it cross-compiles to phones)
+tokenizer = ["dep:tokenizers"]
+# GPU back end (Vulkan compute; shaders built with glslc)
+vulkan = ["dep:ash"]
+# io_uring pool reads (Linux desktops; Android apps are usually denied io_uring)
+uring = ["dep:io-uring"]
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"], optional = true }
+
+ash = { version = "0.38", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { version = "0.7", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1
+
+[profile.test]
+opt-level = 2

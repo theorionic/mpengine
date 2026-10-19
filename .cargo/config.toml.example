@@ -1,0 +1,6 @@
+# Android (arm64) builds: cargo build --release --target aarch64-linux-android
+[target.aarch64-linux-android]
+# copy to .cargo/config.toml and point this at your NDK
+linker = "<NDK>/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang"
+# Cortex-A77 / A55 have the dot-product and fp16 extensions
+rustflags = ["-C", "target-feature=+neon,+dotprod,+fp16"]

@@ -1,0 +1,38 @@
+#version 450
+// y[row0 + r] = sum_j W[r, j] * x[j] for Q8 weights (blocks of 32 int8, one
+// float scale each). 16 threads per row, 4 rows per workgroup; consecutive
+// threads read consecutive words, so a row is read in coalesced 64-byte runs.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer W { uint w[]; };   // [rows, cols / 4] packed int8
+layout(std430, binding = 1) readonly buffer S { float s[]; };  // [rows, cols / 32]
+layout(std430, binding = 2) readonly buffer X { vec4 x[]; };   // [cols / 4]
+layout(std430, binding = 3) buffer Y { float y[]; };           // [rows]
+layout(push_constant) uniform P { uint rows; uint cols; uint row0; uint accumulate; } p;
+shared float red[64];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x & 15u;
+    uint r = gl_WorkGroupID.x * 4u + (gl_LocalInvocationID.x >> 4) + p.row0;
+    float acc = 0.0;
+    if (r < p.rows) {
+        uint words = p.cols >> 2;
+        uint base = r * words;
+        uint sbase = r * (p.cols >> 5);
+        for (uint k = lane; k < words; k += 16u) {
+            uint v = w[base + k];
+            vec4 wv = vec4(bitfieldExtract(int(v), 0, 8), bitfieldExtract(int(v), 8, 8),
+                           bitfieldExtract(int(v), 16, 8), bitfieldExtract(int(v), 24, 8));
+            acc += dot(wv, x[k]) * s[sbase + (k >> 3)];
+        }
+    }
+    red[gl_LocalInvocationID.x] = acc;
+    barrier();
+    for (uint o = 8u; o > 0u; o >>= 1) {
+        if (lane < o) red[gl_LocalInvocationID.x] += red[gl_LocalInvocationID.x + o];
+        barrier();
+    }
+    if (lane == 0u && r < p.rows) {
+        float v = red[gl_LocalInvocationID.x];
+        y[r] = p.accumulate != 0u ? y[r] + v : v;
+    }
+}

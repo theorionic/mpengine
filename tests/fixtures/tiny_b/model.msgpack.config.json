@@ -1,0 +1,22 @@
+{
+ "model": {
+  "vocab_size": 131,
+  "max_len": 48,
+  "d_model": 96,
+  "n_layers": 4,
+  "n_heads": 6,
+  "ffn_mult": 3,
+  "memory_layers": [
+   0,
+   2
+  ],
+  "memory_ffn": true,
+  "n_sub_keys": 32,
+  "pool_heads": 2,
+  "d_key": 32,
+  "d_value": 40,
+  "top_k": 6,
+  "pool_head_concat": true,
+  "pos_encoding": "rope"
+ }
+}

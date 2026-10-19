@@ -1,0 +1,20 @@
+{
+ "model": {
+  "vocab_size": 97,
+  "max_len": 40,
+  "d_model": 64,
+  "n_layers": 3,
+  "n_heads": 4,
+  "ffn_mult": 2,
+  "memory_layers": [
+   1
+  ],
+  "memory_ffn": false,
+  "n_sub_keys": 24,
+  "pool_heads": 3,
+  "d_key": 16,
+  "d_value": 48,
+  "top_k": 5,
+  "pos_encoding": "learned"
+ }
+}
