@@ -28,6 +28,13 @@ Options for `generate`, `check` and `bench-pool`:
 | `--prefill-threads N` | threads for prompts (default: all cores; `--threads` is for decode, default: the fastest cores) |
 | `--threads N`, `--no-populate`, `--no-prefetch`, `--no-overlap`, `--trace f.u32` | compute threads; don't pre-read weights; no mmap page hints; read the pool after the FFN; record routing |
 
+A model split into several msgpack files is converted by pointing `convert` at
+the folder that holds them:
+
+```
+mpe convert model/ --out engine/ --dtype q8     # reads model/*.msgpack and model/model.config.json
+```
+
 ## Slab models
 
 The slab models (compressed attention plus slab memory in some layers) use the

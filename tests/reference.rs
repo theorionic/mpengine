@@ -88,3 +88,16 @@ fn tiny_c_slab_model() {
         }
     }
 }
+
+#[test]
+fn split_files_convert_like_one() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let out = std::env::temp_dir().join(format!("mpe-split-{}", std::process::id()));
+    for (src, name) in [("tiny_c/model.msgpack", "one"), ("tiny_c_split", "split")] {
+        mpengine::format::convert(&fixtures.join(src), None, &out.join(name), mpengine::format::DType::Bf16, mpengine::format::DType::Bf16).unwrap();
+    }
+    for file in ["weights.bin", "slabs.bin", "keys.q8"] {
+        assert_eq!(std::fs::read(out.join("one").join(file)).unwrap(), std::fs::read(out.join("split").join(file)).unwrap(), "{file}");
+    }
+    std::fs::remove_dir_all(&out).unwrap();
+}

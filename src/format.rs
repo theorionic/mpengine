@@ -353,7 +353,20 @@ fn l2_normalize_rows(a: &mut [f32], dim: usize) {
 /// Convert a Flax params file (exported, final or a training checkpoint)
 /// and its `<file>.config.json` into an engine model directory.
 pub fn convert(src: &Path, config: Option<&Path>, out: &Path, wdtype: DType, pool_dtype: DType) -> Result<Manifest> {
+    // `src` is one msgpack file, or a directory holding a model split into several
+    let files: Vec<std::path::PathBuf> = if src.is_dir() {
+        let mut f: Vec<_> = std::fs::read_dir(src)?.map(|e| e.map(|e| e.path())).collect::<std::io::Result<_>>()?;
+        f.retain(|p| p.extension().is_some_and(|x| x == "msgpack"));
+        f.sort();
+        ensure!(!f.is_empty(), "no .msgpack files in {}", src.display());
+        f
+    } else {
+        vec![src.to_path_buf()]
+    };
     let cfg_path = config.map(|p| p.to_path_buf()).unwrap_or_else(|| {
+        if src.is_dir() {
+            return src.join("model.config.json");
+        }
         let s = src.to_string_lossy();
         let base = s.strip_suffix(".state").unwrap_or(&s);
         Path::new(&format!("{base}.config.json")).to_path_buf()
@@ -371,9 +384,14 @@ pub fn convert(src: &Path, config: Option<&Path>, out: &Path, wdtype: DType, poo
     );
     ensure!(cfg.slab_slabs == 0 || cfg.slab_per_layer, "slab tables shared between layers are not supported");
 
-    let file = crate::mmap::Mmap::open(src)?;
-    let root = msgpack::parse(file.bytes())?;
-    let params = msgpack::flatten(&root)?;
+    let maps = files.iter().map(|f| crate::mmap::Mmap::open(f)).collect::<Result<Vec<_>>>()?;
+    let roots = maps.iter().map(|m| msgpack::parse(m.bytes())).collect::<Result<Vec<_>>>()?;
+    let mut params = BTreeMap::new();
+    for (root, f) in roots.iter().zip(&files) {
+        for (name, a) in msgpack::flatten(root)? {
+            ensure!(params.insert(name.clone(), a).is_none(), "{name} is in more than one file (again in {})", f.display());
+        }
+    }
     let get = |name: &str| -> Result<Vec<f32>> {
         params.get(name).with_context(|| format!("{}: no {name}", src.display()))?.to_f32()
     };
