@@ -46,8 +46,7 @@ RAM, then reads only the best N rows (exact keys and values) from `slabs.bin`.
 Without it every row of the picked slabs is read. On a small test model
 trained to end on 32-row reads this cost 0.005 loss; the released large
 models were not trained that way, and their loss with row reads has not been
-measured. The slab router is the trained one: distilling it into a head that
-points at rows, which would remove the int8 copy, is future work.
+measured. The slab router is the trained one. Removing the int8 copy with a distilled head that points at rows is open work: one small test with a learned per-row index did not beat simply compressing the keys.
 
 The slab pool is read through a memory map, so it can stay on disk. Attention
 keeps only a small latent cache (a few MB per 4k tokens). One sequence never
