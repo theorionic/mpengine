@@ -95,21 +95,43 @@ pub fn parse(buf: &[u8]) -> Result<Value<'_>> {
     Reader { buf, pos: 0 }.value()
 }
 
-/// One array of the parameter tree. `data` borrows the file when the array
-/// is stored in one piece, and owns a copy when Flax chunked it.
+/// One array of the parameter tree. `parts` borrow the file: one, or one
+/// per chunk when Flax chunked the array (over 1 GiB), so a table larger
+/// than RAM is never copied whole.
 pub struct Array<'a> {
     pub shape: Vec<usize>,
     pub dtype: String,
-    pub data: std::borrow::Cow<'a, [u8]>,
+    parts: Vec<std::borrow::Cow<'a, [u8]>>,
 }
 
 impl Array<'_> {
+    /// `len` raw bytes from byte `start` of the array, copied only when they cross a chunk boundary.
+    pub fn bytes(&self, mut start: usize, mut len: usize) -> std::borrow::Cow<'_, [u8]> {
+        let mut joined = Vec::new();
+        for p in &self.parts {
+            if start >= p.len() {
+                start -= p.len();
+                continue;
+            }
+            let take = len.min(p.len() - start);
+            if joined.is_empty() && take == len {
+                return std::borrow::Cow::Borrowed(&p[start..start + len]);
+            }
+            joined.extend_from_slice(&p[start..start + take]);
+            (start, len) = (0, len - take);
+            if len == 0 {
+                break;
+            }
+        }
+        assert!(len == 0, "array read past its end");
+        std::borrow::Cow::Owned(joined)
+    }
     pub fn numel(&self) -> usize {
         self.shape.iter().product()
     }
     /// The values as f32 (float32, bfloat16 and float16 arrays).
     pub fn to_f32(&self) -> Result<Vec<f32>> {
-        decode_f32(&self.dtype, &self.data)
+        decode_f32(&self.dtype, &self.bytes(0, self.parts.iter().map(|p| p.len()).sum()))
     }
     pub fn itemsize(&self) -> Result<usize> {
         itemsize(&self.dtype)
@@ -150,7 +172,7 @@ fn ndarray<'a>(payload: &'a [u8]) -> Result<Array<'a>> {
             _ => bail!("ndarray ext: bad shape"),
         })
         .collect::<Result<Vec<_>>>()?;
-    let a = Array { shape, dtype: dtype.to_string(), data: std::borrow::Cow::Borrowed(data) };
+    let a = Array { shape, dtype: dtype.to_string(), parts: vec![std::borrow::Cow::Borrowed(data)] };
     if a.numel() * itemsize(dtype)? != data.len() {
         bail!("ndarray ext: {} bytes for shape {:?} {}", data.len(), a.shape, a.dtype);
     }
@@ -183,12 +205,12 @@ fn leaf<'a>(v: &Value<'a>) -> Result<Option<Array<'a>>> {
         Value::Ext(3, p) => {
             let Value::Array(parts) = parse(p)? else { bail!("npscalar ext") };
             let [Value::Str(dtype), Value::Bin(data)] = &parts[..] else { bail!("npscalar ext") };
-            Ok(Some(Array { shape: vec![], dtype: dtype.to_string(), data: std::borrow::Cow::Borrowed(data) }))
+            Ok(Some(Array { shape: vec![], dtype: dtype.to_string(), parts: vec![std::borrow::Cow::Borrowed(data)] }))
         }
         Value::Float(f) => Ok(Some(Array {
             shape: vec![],
             dtype: "float32".into(),
-            data: std::borrow::Cow::Owned((*f as f32).to_le_bytes().to_vec()),
+            parts: vec![std::borrow::Cow::Owned((*f as f32).to_le_bytes().to_vec())],
         })),
         Value::Map(m) if matches!(get(m, "__msgpack_chunked_array__"), Some(Value::Bool(true))) => {
             let shape = tuple_items(get(m, "shape").context("chunked array: no shape")?)?
@@ -198,14 +220,14 @@ fn leaf<'a>(v: &Value<'a>) -> Result<Option<Array<'a>>> {
                     _ => bail!("chunked array: bad shape"),
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let mut data = Vec::new();
+            let mut parts = Vec::new();
             let mut dtype = String::new();
             for c in tuple_items(get(m, "chunks").context("chunked array: no chunks")?)? {
                 let a = leaf(c)?.context("chunked array: bad chunk")?;
                 dtype = a.dtype;
-                data.extend_from_slice(&a.data);
+                parts.extend(a.parts);
             }
-            Ok(Some(Array { shape, dtype, data: std::borrow::Cow::Owned(data) }))
+            Ok(Some(Array { shape, dtype, parts }))
         }
         _ => Ok(None),
     }
@@ -236,4 +258,20 @@ pub fn flatten<'a>(root: &Value<'a>) -> Result<BTreeMap<String, Array<'a>>> {
     }
     walk(root, "", &mut out)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytes_cross_chunks() {
+        let a = Array { shape: vec![7], dtype: "int8".into(), parts: vec![vec![0, 1, 2].into(), vec![3, 4, 5].into(), vec![6].into()] };
+        for start in 0..7 {
+            for len in 0..=7 - start {
+                let want: Vec<u8> = (start..start + len).map(|x| x as u8).collect();
+                assert_eq!(a.bytes(start, len).as_ref(), want, "{start} {len}");
+            }
+        }
+    }
 }

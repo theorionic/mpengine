@@ -507,7 +507,7 @@ pub fn convert(src: &Path, config: Option<&Path>, out: &Path, wdtype: DType, poo
         let row_in = dim * values.itemsize()?;
         let mut row = vec![0u8; stride];
         for r in 0..rows {
-            let src = &msgpack::decode_f32(&values.dtype, &values.data[r * row_in..(r + 1) * row_in])?;
+            let src = &msgpack::decode_f32(&values.dtype, &values.bytes(r * row_in, row_in))?;
             match pool_dtype {
                 DType::F32 => src.iter().enumerate().for_each(|(j, v)| row[j * 4..j * 4 + 4].copy_from_slice(&v.to_le_bytes())),
                 DType::Bf16 => src.iter().enumerate().for_each(|(j, &v)| row[j * 2..j * 2 + 2].copy_from_slice(&f32_to_bf16(v).to_le_bytes())),
@@ -551,8 +551,8 @@ fn write_slabs(cfg: &Config, params: &BTreeMap<String, msgpack::Array>, out: &Pa
         let values = array("values", [s, r, dv])?;
         let (kn, vn) = (dk * r * keys.itemsize()?, r * dv * values.itemsize()?);
         for slab in 0..s {
-            let k = msgpack::decode_f32(&keys.dtype, &keys.data[slab * kn..(slab + 1) * kn])?;
-            let v = msgpack::decode_f32(&values.dtype, &values.data[slab * vn..(slab + 1) * vn])?;
+            let k = msgpack::decode_f32(&keys.dtype, &keys.bytes(slab * kn, kn))?;
+            let v = msgpack::decode_f32(&values.dtype, &values.bytes(slab * vn, vn))?;
             for row in 0..r {
                 let key: Vec<f32> = (0..dk).map(|j| k[j * r + row]).collect();
                 for &x in key.iter().chain(&v[row * dv..(row + 1) * dv]) {
