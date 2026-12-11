@@ -1,0 +1,37 @@
+{
+ "model": {
+  "vocab_size": 97,
+  "max_len": 59,
+  "d_model": 64,
+  "n_layers": 4,
+  "n_heads": 4,
+  "ffn_mult": 2,
+  "use_memory": false,
+  "memory_layers": [
+   1,
+   3
+  ],
+  "memory_ffn": false,
+  "d_key": 16,
+  "d_value": 48,
+  "slab_slabs": 12,
+  "slab_rows": 32,
+  "slab_top_k": 3,
+  "slab_capacity": 64.0,
+  "slab_per_layer": true,
+  "slab_balance_bias": true,
+  "attn_kind": "compressed",
+  "kv_latent": 32,
+  "kv_rope_dim": 8,
+  "kv_share": 2,
+  "kv_compress": 2,
+  "kv_swa": 8,
+  "kv_fp4": true,
+  "kv_fp8_window": true,
+  "kv_head_proj": true,
+  "pos_encoding": "rope",
+  "rope_scaling": "yarn",
+  "rope_factor": 4.0,
+  "rope_orig_len": 16
+ }
+}

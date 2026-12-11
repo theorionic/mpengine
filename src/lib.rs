@@ -12,6 +12,7 @@ pub mod msgpack;
 pub mod pool;
 pub mod q8;
 pub mod sample;
+pub mod slab;
 pub mod threads;
 #[cfg(feature = "vulkan")]
 pub mod vk;

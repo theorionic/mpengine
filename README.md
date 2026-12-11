@@ -28,6 +28,31 @@ Options for `generate`, `check` and `bench-pool`:
 | `--prefill-threads N` | threads for prompts (default: all cores; `--threads` is for decode, default: the fastest cores) |
 | `--threads N`, `--no-populate`, `--no-prefetch`, `--no-overlap`, `--trace f.u32` | compute threads; don't pre-read weights; no mmap page hints; read the pool after the FFN; record routing |
 
+## Slab models
+
+The slab models (compressed attention plus slab memory in some layers) use the
+same commands; `convert` writes `slabs.bin` (one row of key and value after
+another, slab by slab) and `keys.q8` (an int8 copy of the keys) instead of a
+pool.
+
+```
+mpe convert model.msgpack --out coder/ --dtype q8
+mpe generate coder/ --tokenizer tokenizer.json --prompt "def add(a, b):" -n 100
+mpe generate coder/ ... --slab-rows 32     # row read: 32 rows of each picked slab
+```
+
+`--slab-rows N` ranks the rows of each picked slab with the int8 keys held in
+RAM, then reads only the best N rows (exact keys and values) from `slabs.bin`.
+Without it every row of the picked slabs is read. On a small test model
+trained to end on 32-row reads this cost 0.005 loss; the released large
+models were not trained that way, and their loss with row reads has not been
+measured. The slab router is the trained one: distilling it into a head that
+points at rows, which would remove the int8 copy, is future work.
+
+The slab pool is read through a memory map, so it can stay on disk. Attention
+keeps only a small latent cache (a few MB per 4k tokens). One sequence never
+overflows a slab, so the training-time slab capacity limit does not apply.
+
 ## Layout
 
 | file | what |

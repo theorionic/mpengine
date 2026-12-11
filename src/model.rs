@@ -12,6 +12,7 @@ use crate::format::{Config, DType, Manifest, TensorInfo, Q8_BLOCK};
 use crate::kernels::{self, dot4_bf16, dot4_f32};
 use crate::mmap::Mmap;
 use crate::pool::{self, Pool};
+use crate::slab::{Cache, CompressedAttn, Producer, SlabMem, Slabs};
 use crate::threads::{SyncPtr, ThreadPool};
 use anyhow::{bail, ensure, Context, Result};
 use std::path::Path;
@@ -278,13 +279,18 @@ struct MemLayer {
     out: Linear,
 }
 
+enum Attn {
+    Full { qkv: Linear, out: Linear },
+    Compressed(Box<CompressedAttn>),
+}
+
 struct Layer {
     ln_attn: Norm,
-    qkv: Linear,
-    out: Linear,
+    attn: Attn,
     ln_ffn: Norm,
     ffn: Option<(Linear, Linear)>,
     mem: Option<MemLayer>,
+    slab: Option<SlabMem>,
 }
 
 pub struct LoadOptions {
@@ -297,6 +303,8 @@ pub struct LoadOptions {
     pub pool: pool::Options,
     /// read all weights at load (no page faults on the first tokens)
     pub populate: bool,
+    /// slab models: rows read per picked slab (0 = the whole slab)
+    pub slab_rows: usize,
 }
 
 impl Default for LoadOptions {
@@ -307,6 +315,7 @@ impl Default for LoadOptions {
             spin: Duration::from_micros(200),
             pool: pool::Options::default(),
             populate: true,
+            slab_rows: 0,
         }
     }
 }
@@ -321,6 +330,7 @@ pub struct Model {
     ln_final: Norm,
     sub_keys: &'static [f32],
     pub pool: Option<Pool>,
+    pub slabs: Option<Slabs>,
     pub tp: ThreadPool,
     pub tp_prefill: ThreadPool,
 }
@@ -348,6 +358,8 @@ pub struct Timings {
 pub struct Session {
     k: Vec<f32>, // [layers, max_len, d]
     v: Vec<f32>,
+    /// compressed attention's cache (k and v are then empty)
+    pub cache: Cache,
     pub pos: usize,
     /// routing of every token so far, per memory layer (when recording)
     pub trace: Option<Vec<Vec<u32>>>,
@@ -442,11 +454,38 @@ impl Model {
         for i in 0..cfg.n_layers {
             let l = format!("l{i}");
             let mem = cfg.is_memory_layer(i);
+            let attn = if cfg.compressed() {
+                let producer = match i % cfg.kv_share.max(1) {
+                    0 => Some(Producer { pool: lin(&format!("{l}.kv_pool"))?, bias: vec(&format!("{l}.pool_bias"))?, norm: vec(&format!("{l}.entry_norm"))? }),
+                    _ => None,
+                };
+                Attn::Compressed(Box::new(CompressedAttn {
+                    producer,
+                    local: lin(&format!("{l}.local"))?,
+                    local_norm: vec(&format!("{l}.local_norm"))?,
+                    query: lin(&format!("{l}.query"))?,
+                    key_up: vec(&format!("{l}.key_up"))?,
+                    value_up: vec(&format!("{l}.value_up"))?,
+                    out: lin(&format!("{l}.out"))?,
+                }))
+            } else {
+                Attn::Full { qkv: lin(&format!("{l}.qkv"))?, out: lin(&format!("{l}.out"))? }
+            };
             layers.push(Layer {
                 ln_attn: norm(&format!("{l}.ln_attn"))?,
-                qkv: lin(&format!("{l}.qkv"))?,
-                out: lin(&format!("{l}.out"))?,
+                attn,
                 ln_ffn: norm(&format!("{l}.ln_ffn"))?,
+                slab: if cfg.is_slab_layer(i) {
+                    Some(SlabMem {
+                        query: lin(&format!("{l}.slab_query"))?,
+                        router: lin(&format!("{l}.slab_router"))?,
+                        bias: vec(&format!("{l}.slab_bias"))?,
+                        gate: lin(&format!("{l}.mem_gate"))?,
+                        out: lin(&format!("{l}.mem_out"))?,
+                    })
+                } else {
+                    None
+                },
                 ffn: if !mem || cfg.memory_ffn { Some((lin(&format!("{l}.ffn_in"))?, lin(&format!("{l}.ffn_out"))?)) } else { None },
                 mem: if mem {
                     Some(MemLayer { router: lin(&format!("{l}.router"))?, gate: lin(&format!("{l}.mem_gate"))?, out: lin(&format!("{l}.mem_out"))? })
@@ -464,7 +503,13 @@ impl Model {
         if let Some(p) = &pool {
             ensure!(p.dim == cfg.d_value && p.rows == cfg.pool_rows(), "pool shape");
         }
+        let slabs = match &manifest.slab {
+            Some(s) => Some(Slabs::open(dir, s.clone(), opts.slab_rows)?),
+            None => None,
+        };
+        ensure!(slabs.is_some() == layers.iter().any(|l| l.slab.is_some()), "model.json: slab tables and slab layers differ");
         Ok(Model {
+            slabs,
             embed: mat("embed")?,
             pos_embed: if cfg.pos_encoding == "learned" { Some(vec("pos_embed")?) } else { None },
             ln_final: norm("ln_final")?,
@@ -480,8 +525,8 @@ impl Model {
     }
 
     pub fn session(&self) -> Session {
-        let n = self.cfg.n_layers * self.cfg.max_len * self.cfg.d_model;
-        Session { k: vec![0.0; n], v: vec![0.0; n], pos: 0, trace: None, routing: Vec::new(), timings: Timings::default(), spec: None, overlap_ffn: true }
+        let n = if self.cfg.compressed() { 0 } else { self.cfg.n_layers * self.cfg.max_len * self.cfg.d_model };
+        Session { k: vec![0.0; n], v: vec![0.0; n], cache: Cache::new(self.cfg.n_layers), pos: 0, trace: None, routing: Vec::new(), timings: Timings::default(), spec: None, overlap_ffn: true }
     }
 
     /// Run `tokens` (a prompt chunk, or one new token) after the session's
@@ -583,6 +628,11 @@ impl Model {
                 y.iter_mut().zip(&z).for_each(|(a, b)| *a += b);
                 s.timings.mem += t3.elapsed().as_secs_f64() - waited;
             }
+            if let Some(sm) = &layer.slab {
+                let t3 = Instant::now();
+                sm.forward(tp, cfg, self.slabs.as_ref().unwrap(), self.memory_index(li), &h, &mut y);
+                s.timings.mem += t3.elapsed().as_secs_f64();
+            }
             x.iter_mut().zip(&y).for_each(|(a, b)| *a += b);
         }
         let t5 = Instant::now();
@@ -645,8 +695,15 @@ impl Model {
         let dh = d / nh;
         let t_n = h.len() / d;
         let tp = self.pool_for(h.len() / self.cfg.d_model);
+        let (qkv_w, out_w) = match &layer.attn {
+            Attn::Full { qkv, out } => (qkv, out),
+            Attn::Compressed(a) => {
+                a.forward(tp, cfg, li, s.pos, h, &mut s.cache, out);
+                return Ok(());
+            }
+        };
         let mut qkv = vec![0f32; t_n * 3 * d];
-        layer.qkv.forward(tp, h, &mut qkv);
+        qkv_w.forward(tp, h, &mut qkv);
         let scale = 1.0 / (dh as f32).sqrt();
         let base = li * cfg.max_len * d;
         for t in 0..t_n {
@@ -728,7 +785,7 @@ impl Model {
             tp.run(nh * groups, task);
         }
         drop(_t);
-        layer.out.forward(tp, &att, out);
+        out_w.forward(tp, &att, out);
         Ok(())
     }
 
@@ -878,17 +935,17 @@ fn rope(x: &mut [f32], heads: usize, pos: usize, base: f32) {
 
 /// The k largest (score, index) pairs, sorted by score descending; among
 /// equal scores the earlier pushed (lower index) one ranks first.
-struct TopK {
+pub(crate) struct TopK {
     k: usize,
-    items: Vec<(f32, u32)>,
+    pub(crate) items: Vec<(f32, u32)>,
 }
 
 impl TopK {
-    fn new(k: usize) -> Self {
+    pub(crate) fn new(k: usize) -> Self {
         TopK { k, items: Vec::with_capacity(k + 1) }
     }
     #[inline]
-    fn push(&mut self, v: f32, i: u32) {
+    pub(crate) fn push(&mut self, v: f32, i: u32) {
         if self.items.len() == self.k && v <= self.items[self.k - 1].0 {
             return;
         }

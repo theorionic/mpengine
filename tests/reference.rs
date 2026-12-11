@@ -22,7 +22,7 @@ fn check(variant: &str) {
     let tokens: Vec<u32> = meta["tokens"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
     let want: Vec<f32> = raw(&fx.join("ref_logits.f32"));
     for (mode, cache_rows) in [(Mode::Ram, 0), (Mode::Mmap, 0), (Mode::Pread, 0), (Mode::Direct, 256)] {
-        let opts = LoadOptions { threads: 3, prefill_threads: 2, spin: Duration::from_micros(50), pool: Options { mode, io_threads: 4, cache_rows, prefetch: true }, populate: false };
+        let opts = LoadOptions { threads: 3, prefill_threads: 2, spin: Duration::from_micros(50), pool: Options { mode, io_threads: 4, cache_rows, prefetch: true }, populate: false, slab_rows: 0 };
         let m = match Model::load(&out, opts) {
             Ok(m) => m,
             Err(e) if mode == Mode::Direct => {
@@ -59,4 +59,32 @@ fn tiny_a_learned_positions_pool_replaces_ffn() {
 #[test]
 fn tiny_b_rope_ffn_kept_heads_concatenated() {
     check("tiny_b");
+}
+
+/// The slab model, f32 weights: whole slabs, and 8 rows of each picked slab.
+/// Fed in one call, token by token, and in uneven chunks (the cache must
+/// carry unfinished blocks and the window across calls).
+#[test]
+fn tiny_c_slab_model() {
+    let fx = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny_c");
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("tiny_c_f32");
+    convert(&fx.join("model.msgpack"), None, &out, DType::F32, DType::F32).unwrap();
+    let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(fx.join("ref.json")).unwrap()).unwrap();
+    let tokens: Vec<u32> = meta["tokens"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+    for (slab_rows, file) in [(0, "ref_logits.f32"), (8, "ref_logits_rows.f32")] {
+        let want: Vec<f32> = raw(&fx.join(file));
+        let m = Model::load(&out, LoadOptions { threads: 3, prefill_threads: 2, slab_rows, ..Default::default() }).unwrap();
+        let v = m.cfg.vocab_size;
+        for chunks in [vec![tokens.len()], vec![1; tokens.len()], vec![5, 1, 9, 2, 20, 19]] {
+            assert_eq!(chunks.iter().sum::<usize>(), tokens.len());
+            let mut s = m.session();
+            let mut got = Vec::new();
+            for n in &chunks {
+                let at = got.len() / v;
+                got.extend(m.forward(&mut s, &tokens[at..at + n], true).unwrap());
+            }
+            let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(err < 1e-4, "slab_rows {slab_rows}, chunks {chunks:?}: logit error {err}");
+        }
+    }
 }

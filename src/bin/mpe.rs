@@ -83,6 +83,7 @@ fn load(a: &Args) -> Result<Model> {
             spin: Duration::from_micros(a.num("spin-us", 200)?),
             pool: pool_options(a)?,
             populate: !a.flag("no-populate"),
+            slab_rows: a.num("slab-rows", 0)?,
         },
     )?;
     let c = &m.cfg;
@@ -102,6 +103,16 @@ fn load(a: &Args) -> Result<Model> {
         if a.flag("cold") {
             p.drop_caches();
         }
+    }
+    if let Some(s) = &m.slabs {
+        eprintln!(
+            "slabs: {} layers x {} slabs x {} rows, {} per slab read, {:.0} KB per token and memory layer",
+            s.info.layers,
+            s.info.slabs,
+            s.info.rows,
+            if s.rows_read == 0 { "all rows".to_string() } else { format!("{} rows", s.rows_read) },
+            s.bytes_per_read(c.slab_top_k) as f64 / 1024.0
+        );
     }
     Ok(m)
 }
@@ -382,7 +393,7 @@ fn check(a: &Args) -> Result<()> {
         let tol: f64 = tol.parse()?;
         let slot_frac = slot_ok.0 as f64 / slot_ok.1.max(1) as f64;
         ensure!(r1.0 <= tol && r2.0 <= tol, "logit error above --tol {tol}");
-        ensure!(slot_frac >= a.num("min-slots", 0.999)?, "routing differs: {slot_frac:.4}");
+        ensure!(slot_ok.1 == 0 || slot_frac >= a.num("min-slots", 0.999)?, "routing differs: {slot_frac:.4}");
         println!("ok (tol {tol})");
     }
     Ok(())

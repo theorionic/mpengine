@@ -56,6 +56,51 @@ pub struct Config {
     pub pos_encoding: String,
     #[serde(default = "rope_base")]
     pub rope_base: f32,
+    // YaRN scaling of the rotary frequencies for a longer context ("" = off)
+    #[serde(default)]
+    pub rope_scaling: String,
+    #[serde(default)]
+    pub rope_factor: f32,
+    #[serde(default)]
+    pub rope_orig_len: usize,
+    #[serde(default = "beta_fast")]
+    pub rope_beta_fast: f32,
+    #[serde(default = "beta_slow")]
+    pub rope_beta_slow: f32,
+    #[serde(default = "auto")]
+    pub rope_mscale: f32,
+    // compressed attention (slab.rs); "" or "mha" = plain attention
+    #[serde(default)]
+    pub attn_kind: String,
+    #[serde(default)]
+    pub kv_latent: usize,
+    #[serde(default)]
+    pub kv_rope_dim: usize,
+    #[serde(default)]
+    pub kv_share: usize,
+    #[serde(default)]
+    pub kv_compress: usize,
+    #[serde(default)]
+    pub kv_swa: usize,
+    #[serde(default)]
+    pub kv_fp4: bool,
+    #[serde(default)]
+    pub kv_fp8_window: bool,
+    #[serde(default)]
+    pub kv_head_proj: bool,
+    #[serde(default)]
+    pub kv_qk_norm: bool,
+    #[serde(default)]
+    pub idx_topk: usize,
+    // slab memory (slab.rs); slab_slabs = 0: none
+    #[serde(default)]
+    pub slab_slabs: usize,
+    #[serde(default)]
+    pub slab_rows: usize,
+    #[serde(default)]
+    pub slab_top_k: usize,
+    #[serde(default)]
+    pub slab_per_layer: bool,
 }
 
 fn yes() -> bool {
@@ -73,6 +118,15 @@ fn learned() -> String {
 fn rope_base() -> f32 {
     10000.0
 }
+fn beta_fast() -> f32 {
+    32.0
+}
+fn beta_slow() -> f32 {
+    1.0
+}
+fn auto() -> f32 {
+    -1.0
+}
 
 impl Config {
     pub fn is_memory_layer(&self, i: usize) -> bool {
@@ -80,6 +134,39 @@ impl Config {
     }
     pub fn pool_rows(&self) -> usize {
         self.n_sub_keys * self.n_sub_keys
+    }
+    pub fn is_slab_layer(&self, i: usize) -> bool {
+        self.slab_slabs > 0 && self.memory_layers.contains(&i)
+    }
+    pub fn compressed(&self) -> bool {
+        self.attn_kind == "compressed"
+    }
+    fn yarn(&self) -> bool {
+        self.rope_scaling == "yarn" && self.rope_factor != 1.0
+    }
+    /// Inverse rotary frequencies of 2 * half channels (attention.rope_freqs).
+    pub fn inv_freqs(&self, half: usize) -> Vec<f32> {
+        (0..half)
+            .map(|i| {
+                let inv = self.rope_base.powf(-(i as f32) / half as f32);
+                if !self.yarn() {
+                    return inv;
+                }
+                let turns = self.rope_orig_len as f32 * inv / (2.0 * std::f32::consts::PI);
+                let keep = ((turns - self.rope_beta_slow) / (self.rope_beta_fast - self.rope_beta_slow)).clamp(0.0, 1.0);
+                inv / self.rope_factor * (1.0 - keep) + inv * keep
+            })
+            .collect()
+    }
+    /// YaRN's factor on the attention logits (attention.logit_scale).
+    pub fn logit_scale(&self) -> f32 {
+        if !self.yarn() {
+            1.0
+        } else if self.rope_mscale >= 0.0 {
+            self.rope_mscale
+        } else {
+            (0.1 * self.rope_factor.ln() + 1.0).powi(2)
+        }
     }
     /// Width of one pool read (heads summed, or concatenated).
     pub fn mem_width(&self) -> usize {
@@ -163,12 +250,33 @@ pub struct PoolInfo {
     pub row_stride: usize,
 }
 
+/// slabs.bin: rows of [key d_key | value d_value] in bf16, slab after slab,
+/// memory layer after memory layer. keys.q8: every row's key as int8, then
+/// one f32 scale per row.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SlabInfo {
+    pub layers: usize,
+    /// slabs per memory layer
+    pub slabs: usize,
+    pub rows: usize,
+    pub d_key: usize,
+    pub d_value: usize,
+}
+
+impl SlabInfo {
+    pub fn row_bytes(&self) -> usize {
+        (self.d_key + self.d_value) * 2
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Manifest {
     pub format: u32,
     pub config: Config,
     pub tensors: BTreeMap<String, TensorInfo>,
     pub pool: Option<PoolInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slab: Option<SlabInfo>,
     /// Pool temperature (exp of the clipped log temperature).
     pub temperature: f32,
     pub source: String,
@@ -255,6 +363,13 @@ pub fn convert(src: &Path, config: Option<&Path>, out: &Path, wdtype: DType, poo
     let cfg: Config = serde_json::from_value(cfg_json.get("model").cloned().unwrap_or(cfg_json.clone()))?;
     ensure!(cfg.d_model % cfg.n_heads == 0, "d_model not divisible by n_heads");
     ensure!(matches!(cfg.pos_encoding.as_str(), "learned" | "rope"), "pos_encoding {}", cfg.pos_encoding);
+    ensure!(matches!(cfg.rope_scaling.as_str(), "" | "yarn"), "rope_scaling {}", cfg.rope_scaling);
+    ensure!(matches!(cfg.attn_kind.as_str(), "" | "mha" | "compressed"), "attn_kind {}", cfg.attn_kind);
+    ensure!(
+        !cfg.compressed() || (cfg.kv_head_proj && !cfg.kv_qk_norm && cfg.idx_topk == 0 && cfg.pos_encoding == "rope"),
+        "compressed attention: only kv_head_proj, rope, no indexer, no qk norm"
+    );
+    ensure!(cfg.slab_slabs == 0 || cfg.slab_per_layer, "slab tables shared between layers are not supported");
 
     let file = crate::mmap::Mmap::open(src)?;
     let root = msgpack::parse(file.bytes())?;
@@ -286,6 +401,45 @@ pub fn convert(src: &Path, config: Option<&Path>, out: &Path, wdtype: DType, poo
         let l = format!("l{i}");
         w.put(&format!("{l}.ln_attn.scale"), &[d], DType::F32, &get(&format!("ln_attn_{i}/scale"))?)?;
         w.put(&format!("{l}.ln_attn.bias"), &[d], DType::F32, &get(&format!("ln_attn_{i}/bias"))?)?;
+        if cfg.compressed() {
+            let (c, r, nh, m) = (cfg.kv_latent, cfg.kv_rope_dim, cfg.n_heads, cfg.kv_compress);
+            let (dh, a) = (d / nh, format!("attn_{i}"));
+            // a [in, out] kernel without bias
+            let plain = |w: &mut Writer<_>, name: &str, key: &str, n_in: usize, n_out: usize, dt: DType| -> Result<()> {
+                let k = get(&format!("{a}/{key}"))?;
+                ensure!(k.len() == n_in * n_out, "{a}/{key}: {} values, expected {n_in} x {n_out}", k.len());
+                w.put(&format!("{l}.{name}.w"), &[n_out, n_in], dt, &transpose(&k, n_in, n_out))?;
+                w.put(&format!("{l}.{name}.b"), &[n_out], DType::F32, &vec![0.0; n_out])
+            };
+            if i % cfg.kv_share.max(1) == 0 {
+                plain(&mut w, "kv_pool", "kv_pool", d, 2 * c, wdtype)?;
+                w.put(&format!("{l}.pool_bias"), &[m, c], DType::F32, &get(&format!("{a}/pool_bias"))?)?;
+                w.put(&format!("{l}.entry_norm"), &[c], DType::F32, &get(&format!("{a}/entry_norm/scale"))?)?;
+            }
+            plain(&mut w, "local", "local_kv", d, c, wdtype)?;
+            w.put(&format!("{l}.local_norm"), &[c], DType::F32, &get(&format!("{a}/local_norm/scale"))?)?;
+            plain(&mut w, "query", "query", d, d, wdtype)?; // [d, H, dh]
+            // key_up [C - R, H, n] -> [H, C - R, n]; value_up [C, H, dh] -> [H, dh, C]
+            let (n, ku, vu) = (dh - r, get(&format!("{a}/key_up"))?, get(&format!("{a}/value_up"))?);
+            ensure!(ku.len() == (c - r) * nh * n && vu.len() == c * nh * dh, "{a}: key_up / value_up shape");
+            let mut k2 = vec![0f32; ku.len()];
+            let mut v2 = vec![0f32; vu.len()];
+            for h in 0..nh {
+                for x in 0..c - r {
+                    for e in 0..n {
+                        k2[(h * (c - r) + x) * n + e] = ku[(x * nh + h) * n + e];
+                    }
+                }
+                for e in 0..dh {
+                    for x in 0..c {
+                        v2[(h * dh + e) * c + x] = vu[(x * nh + h) * dh + e];
+                    }
+                }
+            }
+            w.put(&format!("{l}.key_up"), &[nh * (c - r), n], DType::F32, &k2)?;
+            w.put(&format!("{l}.value_up"), &[nh * dh, c], DType::F32, &v2)?;
+            plain(&mut w, "out", "out", d, d, wdtype)?; // [H, dh, d]
+        } else {
         // query/key/value kernels [d, H, dh] fused into one [3d, d] matrix
         let mut qkv = Vec::with_capacity(3 * d * d);
         let mut qkv_b = Vec::with_capacity(3 * d);
@@ -296,12 +450,30 @@ pub fn convert(src: &Path, config: Option<&Path>, out: &Path, wdtype: DType, poo
         w.put(&format!("{l}.qkv.w"), &[3 * d, d], wdtype, &qkv)?;
         w.put(&format!("{l}.qkv.b"), &[3 * d], DType::F32, &qkv_b)?;
         dense(&mut w, &format!("{l}.out"), &format!("attn_{i}/out"), d, d, wdtype)?; // [H, dh, d] = [d, d]
+        }
         w.put(&format!("{l}.ln_ffn.scale"), &[d], DType::F32, &get(&format!("ln_ffn_{i}/scale"))?)?;
         w.put(&format!("{l}.ln_ffn.bias"), &[d], DType::F32, &get(&format!("ln_ffn_{i}/bias"))?)?;
         let mem = cfg.is_memory_layer(i);
+        // a slab layer keeps its FFN (memory_ffn only concerns the row pool)
         if !mem || cfg.memory_ffn {
             dense(&mut w, &format!("{l}.ffn_in"), &format!("ffn_in_{i}"), d, ffn, wdtype)?;
             dense(&mut w, &format!("{l}.ffn_out"), &format!("ffn_out_{i}"), ffn, d, wdtype)?;
+        }
+        if cfg.is_slab_layer(i) {
+            let s = cfg.slab_slabs / cfg.memory_layers.len();
+            // routing stays float32
+            dense(&mut w, &format!("{l}.slab_query"), &format!("slab_query_{i}"), d, cfg.d_key, DType::F32)?;
+            let k = get(&format!("slab_router_{i}/kernel"))?;
+            ensure!(k.len() == d * s, "slab_router_{i}: {} values, expected {d} x {s}", k.len());
+            w.put(&format!("{l}.slab_router.w"), &[s, d], DType::F32, &transpose(&k, d, s))?;
+            w.put(&format!("{l}.slab_router.b"), &[s], DType::F32, &vec![0.0; s])?;
+            let bias = match params.contains_key(&format!("slab_table_{i}/bias")) {
+                true => get(&format!("slab_table_{i}/bias"))?,
+                false => vec![0.0; s],
+            };
+            w.put(&format!("{l}.slab_bias"), &[s], DType::F32, &bias)?;
+            dense(&mut w, &format!("{l}.mem_gate"), &format!("mem_gate_{i}"), d, cfg.d_value, wdtype)?;
+            dense(&mut w, &format!("{l}.mem_out"), &format!("mem_out_{i}"), cfg.d_value, d, wdtype)?;
         }
         if mem {
             // routing stays float32: top-k picks must not change with rounding
@@ -346,8 +518,59 @@ pub fn convert(src: &Path, config: Option<&Path>, out: &Path, wdtype: DType, poo
         pw.flush()?;
         pool = Some(PoolInfo { file: "pool.bin".into(), rows, dim, dtype: pool_dtype, row_stride: stride });
     }
+    let slab = if cfg.slab_slabs > 0 { Some(write_slabs(&cfg, &params, out)?) } else { None };
     w.out.flush()?;
-    let m = Manifest { format: FORMAT, config: cfg, tensors: w.tensors, pool, temperature, source: src.display().to_string() };
+    let m = Manifest { format: FORMAT, config: cfg, tensors: w.tensors, pool, slab, temperature, source: src.display().to_string() };
     std::fs::write(out.join("model.json"), serde_json::to_string_pretty(&m)?)?;
     Ok(m)
+}
+
+/// slabs.bin and keys.q8 from the slab_table_<layer> params, one slab at a
+/// time (the tables are far larger than the backbone).
+fn write_slabs(cfg: &Config, params: &BTreeMap<String, msgpack::Array>, out: &Path) -> Result<SlabInfo> {
+    let info = SlabInfo {
+        layers: cfg.memory_layers.len(),
+        slabs: cfg.slab_slabs / cfg.memory_layers.len(),
+        rows: cfg.slab_rows,
+        d_key: cfg.d_key,
+        d_value: cfg.d_value,
+    };
+    let (s, r, dk, dv) = (info.slabs, info.rows, info.d_key, info.d_value);
+    let mut rows = BufWriter::with_capacity(1 << 22, std::fs::File::create(out.join("slabs.bin"))?);
+    let mut q8 = BufWriter::with_capacity(1 << 22, std::fs::File::create(out.join("keys.q8"))?);
+    let mut scales = Vec::with_capacity(info.layers * s * r);
+    let mut layers = cfg.memory_layers.clone();
+    layers.sort_unstable();
+    for i in layers {
+        let array = |name: &str, shape: [usize; 3]| -> Result<&msgpack::Array> {
+            let a = params.get(&format!("slab_table_{i}/{name}")).with_context(|| format!("no slab_table_{i}/{name}"))?;
+            ensure!(a.shape == shape, "slab_table_{i}/{name}: shape {:?}, expected {shape:?}", a.shape);
+            Ok(a)
+        };
+        let keys = array("keys", [s, dk, r])?;
+        let values = array("values", [s, r, dv])?;
+        let (kn, vn) = (dk * r * keys.itemsize()?, r * dv * values.itemsize()?);
+        for slab in 0..s {
+            let k = msgpack::decode_f32(&keys.dtype, &keys.data[slab * kn..(slab + 1) * kn])?;
+            let v = msgpack::decode_f32(&values.dtype, &values.data[slab * vn..(slab + 1) * vn])?;
+            for row in 0..r {
+                let key: Vec<f32> = (0..dk).map(|j| k[j * r + row]).collect();
+                for &x in key.iter().chain(&v[row * dv..(row + 1) * dv]) {
+                    rows.write_all(&f32_to_bf16(x).to_le_bytes())?;
+                }
+                let m = key.iter().fold(0f32, |m, x| m.max(x.abs()));
+                let inv = if m > 0.0 { 127.0 / m } else { 0.0 };
+                for &x in &key {
+                    q8.write_all(&[(x * inv).round() as i8 as u8])?;
+                }
+                scales.push(m / 127.0);
+            }
+        }
+    }
+    for x in scales {
+        q8.write_all(&x.to_le_bytes())?;
+    }
+    rows.flush()?;
+    q8.flush()?;
+    Ok(info)
 }
